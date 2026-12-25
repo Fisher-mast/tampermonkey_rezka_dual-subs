@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Dual Subtitles (UK + EN)
 // @namespace    local.dualsubs
-// @version      1.2
-// @description  Показує українські та англійські субтитри одночасно
+// @version      1.3
+// @description  Показує українські (або російські, якщо українських немає) та англійські субтитри одночасно
 // @match        https://rezka.ag/*
 // @run-at       document-start
 // @grant        none
@@ -17,7 +17,7 @@
   const POSITION = 'bottom';      // 'bottom' або 'top' (якщо лізе на рідні субтитри сайту)
   const HIDE_SELECTOR = '';       // CSS-селектор рідних субтитрів сайту, напр. '.jw-text-track-display, .vjs-text-track-display'
 
-  const store = { uk: null, en: null };   // масиви cue: {s, e, t}
+  const store = { uk: null, ru: null, en: null };   // масиви cue: {s, e, t}
   const seen = new Set();
 
   // ---------- парсинг SRT / VTT ----------
@@ -45,7 +45,7 @@
     const sample = cues.slice(0, 80).map(c => c.t).join(' ');
     const cyr = (sample.match(/[\u0400-\u04FF]/g) || []).length;
     const lat = (sample.match(/[A-Za-z]/g) || []).length;
-    if (cyr > lat) return /[іїєґІЇЄҐ]/.test(sample) ? 'uk' : null; // російську ігноруємо
+    if (cyr > lat) return /[іїєґ]/i.test(sample) ? 'uk' : /[ыэъё]/i.test(sample) ? 'ru' : null;
     return lat > 20 ? 'en' : null;
   }
 
@@ -88,7 +88,7 @@
   function autoStep() {
     if (offDone || Date.now() - autoStart > 90000) { clearInterval(autoTimer); return; }
     // достатньо однієї мови: другої в серії може не бути
-    if ((store.uk || store.en) && disableNativeViaApi()) offDone = true;
+    if ((store.uk || store.ru || store.en) && disableNativeViaApi()) offDone = true;
   }
   startAuto();
 
@@ -129,9 +129,10 @@
 
   // ---------- прямі посилання на .vtt з конфігурації плеєра ("subtitle":"[Українська]url,[English]url") ----------
   const RE_LABEL_UK = /^(українська|украинский|ukrainian)$/i;
+  const RE_LABEL_RU = /^(русский|російська|russian)$/i;
   const RE_LABEL_EN = /^(english|английский|англійська)$/i;
   let lastConfig = null;   // значення "subtitle" поточної серії
-  function clearSubs() { store.uk = null; store.en = null; seen.clear(); }
+  function clearSubs() { store.uk = store.ru = store.en = null; seen.clear(); }
   function ingestConfig(text) {
     if (!text || typeof text !== 'string') return;
     const m = text.match(/"subtitle"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|false|null)/);
@@ -146,7 +147,7 @@
     let x;
     while ((x = re.exec(s))) {
       const label = x[1].trim(), url = x[2];
-      if (!RE_LABEL_UK.test(label) && !RE_LABEL_EN.test(label)) continue;
+      if (![RE_LABEL_UK, RE_LABEL_RU, RE_LABEL_EN].some(r => r.test(label))) continue;
       if (seen.has(url)) continue;
       origFetch(url).then(r => r.text()).then(t => { if (lastConfig === s) addSubs(t, url); })
         .catch(err => console.warn('[DualSubs] direct fetch failed', url, err));
@@ -251,7 +252,7 @@
 
   setInterval(() => {
     const v = biggestVideo();
-    if (!v || (!store.uk && !store.en)) { box.remove(); return; }
+    if (!v || (!store.uk && !store.ru && !store.en)) { box.remove(); return; }
     const host = document.fullscreenElement && document.fullscreenElement !== v
       ? document.fullscreenElement : document.body;
     if (box.parentNode !== host) host.appendChild(box);
@@ -271,7 +272,7 @@
     // вимкнути рідне відображення треків (дані залишаються доступними)
     for (const tt of v.textTracks) if (tt.mode === 'showing') tt.mode = 'hidden';
 
-    const uk = active(store.uk, v.currentTime), en = active(store.en, v.currentTime);
+    const uk = active(store.uk || store.ru, v.currentTime), en = active(store.en, v.currentTime);
     lineUk.textContent = uk;
     lineEn.textContent = en;
     hideNative(v, [uk, en, ...uk.split('\n'), ...en.split('\n')]);
