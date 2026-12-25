@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Dual Subtitles (UK + EN)
 // @namespace    local.dualsubs
-// @version      1.0
+// @version      1.2
 // @description  Показує українські та англійські субтитри одночасно
-// @match        *://*/*
+// @match        https://rezka.ag/*
 // @run-at       document-start
 // @grant        none
+// @updateURL    https://raw.githubusercontent.com/Fisher-mast/tampermonkey_rezka_dual-subs/main/dual-subs.user.js
+// @downloadURL  https://raw.githubusercontent.com/Fisher-mast/tampermonkey_rezka_dual-subs/main/dual-subs.user.js
 // ==/UserScript==
 
 (function () {
@@ -47,41 +49,17 @@
     return lat > 20 ? 'en' : null;
   }
 
-  // PlayerJS: коли обидві мови завантажено, натискаємо "откл." у меню субтитрів
-  function fire(el) {
-    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-      const C = type.startsWith('pointer') ? PointerEvent : MouseEvent;
-      el.dispatchEvent(new C(type, { bubbles: true, cancelable: true, view: window }));
-    }
-  }
-  const visible = el => el.checkVisibility ? el.checkVisibility({ visibilityProperty: true }) : el.getClientRects().length > 0;
-
-  const RE_UK = /^(українська|украинский|ukrainian)$/i;
-  const RE_EN = /^(english|английский|англійська)$/i;
-  const RE_OFF = /^(откл\.?|выкл\.?|вимк\.?|off)$/i;
-
-  function findItem(re) {
-    return [...document.querySelectorAll('[f2id]')]
-      .find(e => re.test((e.textContent || '').trim()) && visible(e));
-  }
-  function openMenu() {
-    const cc = document.getElementById('cdnplayer_control_cc');
-    if (!cc) return false;
-    fire(cc.lastElementChild || cc);        // останній pjsdiv — клікабельна зона кнопки CC
-    return true;
-  }
-
-  // автоматично: відкрити меню CC → Українська → відкрити → English → відкрити → откл.
-  let offDone = false, lastAct = 0, lastMenu = 0, autoStart = 0, autoTimer = null;
+  // рідні субтитри вимикаємо лише через API плеєра, без імітації кліків
+  let offDone = false, autoStart = 0, autoTimer = null;
   function startAuto() {
     clearInterval(autoTimer);
-    offDone = false; lastAct = 0; lastMenu = 0; autoStart = Date.now();
+    offDone = false; autoStart = Date.now();
     autoTimer = setInterval(autoStep, 600);
   }
   // нова серія/сезон: скидаємо субтитри й запускаємо автоматику заново
   function resetForNewMedia(reason) {
-    // якщо конфіг серії щойно прийшов (AJAX раніше за loadstart) — не стираємо свіжі субтитри
-    if (Date.now() - lastIngest > 5000) { store.uk = null; store.en = null; seen.clear(); }
+    // якщо є конфіг плеєра, субтитри змінює лише новий конфіг (ingestConfig)
+    if (lastConfig === null) clearSubs();
     console.log('[DualSubs] new media (' + reason + '), restarting');
     startAuto();
   }
@@ -108,21 +86,9 @@
   }
 
   function autoStep() {
-    const now = Date.now();
-    if (offDone || now - autoStart > 90000) { clearInterval(autoTimer); return; }
-    if (store.uk && store.en && disableNativeViaApi()) { offDone = true; return; }
-    if (!document.getElementById('cdnplayer_control_cc')) return;   // не кадр з плеєром
-    if (now - lastAct < 1500) return;                               // даємо меню закритись/відкритись
-    const re = !store.uk ? RE_UK : !store.en ? RE_EN : RE_OFF;
-    const item = findItem(re);
-    if (item) {
-      fire(item);
-      lastAct = now;
-      if (re === RE_OFF) { offDone = true; console.log('[DualSubs] native subtitles switched off'); }
-      else console.log('[DualSubs] auto:', re === RE_UK ? 'UK' : 'EN');
-    } else if (now - lastMenu > 2000 && openMenu()) {
-      lastMenu = now; lastAct = now - 800;
-    }
+    if (offDone || Date.now() - autoStart > 90000) { clearInterval(autoTimer); return; }
+    // достатньо однієї мови: другої в серії може не бути
+    if ((store.uk || store.en) && disableNativeViaApi()) offDone = true;
   }
   startAuto();
 
@@ -142,7 +108,6 @@
   setInterval(() => {
     if (location.href !== lastHref) { lastHref = location.href; resetForNewMedia('url'); }
   }, 1000);
-  function maybeDisableNative() {}
 
   function addSubs(text, key) {
     if (!text || seen.has(key)) return;
@@ -154,7 +119,6 @@
     if (lang) {
       store[lang] = cues;
       console.log('[DualSubs]', lang, cues.length, 'cues', key);
-      maybeDisableNative();
     }
   }
 
@@ -166,21 +130,25 @@
   // ---------- прямі посилання на .vtt з конфігурації плеєра ("subtitle":"[Українська]url,[English]url") ----------
   const RE_LABEL_UK = /^(українська|украинский|ukrainian)$/i;
   const RE_LABEL_EN = /^(english|английский|англійська)$/i;
-  let lastIngest = 0;
+  let lastConfig = null;   // значення "subtitle" поточної серії
+  function clearSubs() { store.uk = null; store.en = null; seen.clear(); }
   function ingestConfig(text) {
     if (!text || typeof text !== 'string') return;
-    const m = text.match(/"subtitle"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    const m = text.match(/"subtitle"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|false|null)/);
     if (!m) return;
     let s;
-    try { s = JSON.parse('"' + m[1] + '"'); } catch (e) { return; }
+    try { s = JSON.parse('"' + (m[1] || '') + '"'); } catch (e) { return; }
+    if (s === lastConfig) return;
+    lastConfig = s;
+    clearSubs();   // нова серія: не лишаємо субтитри попередньої
+    startAuto();
     const re = /\[([^\]]+)\]\s*(https?:[^,\s\[]+)/g;
     let x;
     while ((x = re.exec(s))) {
       const label = x[1].trim(), url = x[2];
       if (!RE_LABEL_UK.test(label) && !RE_LABEL_EN.test(label)) continue;
       if (seen.has(url)) continue;
-      lastIngest = Date.now();
-      origFetch(url).then(r => r.text()).then(t => addSubs(t, url))
+      origFetch(url).then(r => r.text()).then(t => { if (lastConfig === s) addSubs(t, url); })
         .catch(err => console.warn('[DualSubs] direct fetch failed', url, err));
     }
   }
